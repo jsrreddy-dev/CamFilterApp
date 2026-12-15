@@ -1,5 +1,4 @@
-opencv-python
-mediapipe
-pyvirtualcam
-numpy
-flet
+flet[desktop]==0.80.4
+opencv-python==4.13.0.90
+numpy==2.4.1
+pyvirtualcam==0.15.0

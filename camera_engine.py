@@ -1,39 +1,51 @@
-import cv2
+import logging
 import threading
 import time
-import logging
+
+import cv2
+import pyvirtualcam
+
+from filters import (
+    apply_brightness_contrast,
+    apply_color_preset,
+    apply_hdr,
+    apply_saturation,
+    apply_sharpness,
+    apply_vignette,
+    apply_zoom,
+)
+
 
 class CameraEngine:
+    """Captures, filters and broadcasts frames on a background thread.
+
+    The UI sets the filter attributes directly; the loop reads them once per frame.
+    """
+
     def __init__(self, camera_index=0):
         self.camera_index = camera_index
-        self.pending_index = None # For safe switching
+        self.pending_index = None  # camera requested by the UI, picked up by the loop
         self.running = False
         self.thread = None
         self.cap = None
         self.latest_frame = None
         self.lock = threading.Lock()
-        
-        # Filter States: Basic
-        self.blur_strength = 0 # 0 = off, 1 = on
-        self.face_enhance = 0
-        self.brightness = 1.0
-        self.contrast = 1.0
-        
-        # Filter States: Zoom and Pan
-        self.zoom_level = 1.0
-        self.pan_x = 0.0 # -1.0 to 1.0
-        self.pan_y = 0.0 # -1.0 to 1.0
-        
-        # Filter States: Pro / Color
+
+        self.brightness = 1.0  # 0.0 to 2.0
+        self.contrast = 1.0  # 0.0 to 2.0
+        self.saturation = 1.0  # 0.0 to 2.0
         self.hdr_enabled = False
-        self.color_preset = "none" # none, cinematic, warm, cool, bw_noir
-        self.saturation = 1.0 # 0.0 to 2.0
-        self.vignette_strength = 0.0 # 0.0 to 1.0
-        self.sharpness = 0.0 # 0.0 to 2.0
-        
+        self.zoom_level = 1.0  # 1.0 to 3.0
+        self.pan_x = 0.0  # -1.0 to 1.0
+        self.pan_y = 0.0  # -1.0 to 1.0
+        self.color_preset = "none"  # none, cinematic, warm, cool, bw_noir
+        self.vignette_strength = 0.0  # 0.0 to 1.0
+        self.sharpness = 0.0  # 0.0 to 2.0
+
         self.broadcast_enabled = False
+        self.broadcast_failed = False
         self.vcam = None
-    
+
     @staticmethod
     def get_available_cameras(max_check=5):
         available = []
@@ -41,242 +53,130 @@ class CameraEngine:
             cap = cv2.VideoCapture(i)
             if cap.isOpened():
                 available.append(i)
-                cap.release()
+            cap.release()
         return available
-        
+
     def set_camera(self, index):
-        # Non-blocking request to switch
-        logging.info(f"Requesting switch to camera index {index}")
         self.pending_index = index
-        
+
+    def set_broadcast(self, enabled):
+        self.broadcast_failed = False
+        self.broadcast_enabled = enabled
+
     def start(self):
         if self.running:
             return
-        
-        logging.info(f"Starting CameraEngine on index {self.camera_index}")
-        # Initialization happens in loop now for consistency
         self.running = True
         self.thread = threading.Thread(target=self._process_loop, daemon=True)
         self.thread.start()
-        
+
     def stop(self):
-        logging.info("Stopping CameraEngine...")
         self.running = False
         if self.thread:
             self.thread.join()
         if self.cap:
             self.cap.release()
-        
-        # Cleanup Virtual Camera
+        self._close_vcam()
+        logging.info("CameraEngine stopped.")
+
+    def _close_vcam(self):
         if self.vcam:
             self.vcam.close()
             self.vcam = None
-            
-        logging.info("CameraEngine stopped.")
 
-    def _open_camera_robust(self, index):
-        """Attempts to open camera with resolution fallback: 1080p -> 720p -> Default"""
-        resolutions = [
-            (1920, 1080), # 1080p
-            (1280, 720),  # 720p
-            None          # Default
-        ]
-        
-        for res in resolutions:
+    def _open_camera(self, index):
+        """Open a camera at 1080p, falling back to 720p, then its default resolution."""
+        for res in ((1920, 1080), (1280, 720), None):
             cap = cv2.VideoCapture(index)
-            if not cap.isOpened():
-                continue
-                
-            if res:
-                w, h = res
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-                logging.info(f"Trying camera {index} at {w}x{h}...")
-            else:
-                logging.info(f"Trying camera {index} at default resolution...")
-            
-            # Test read
-            processed = False
-            for _ in range(3): # Try reading a few frames to let it settle
-                ret, frame = cap.read()
-                if ret:
-                    processed = True
-                    break
-                time.sleep(0.1)
-                
-            if processed:
-                logging.info(f"Camera {index} initialized successfully.")
-                return cap
-            
-            # Failed, release and try next
-            logging.warning(f"Failed to read from camera {index} at requested settings.")
+            if cap.isOpened():
+                if res:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, res[0])
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, res[1])
+                for _ in range(3):  # some cameras drop the first frames
+                    if cap.read()[0]:
+                        logging.info(f"Camera {index} opened at {res or 'default resolution'}")
+                        return cap
+                    time.sleep(0.1)
             cap.release()
-            
+        logging.error(f"Could not open camera {index}")
         return None
 
-    def _process_loop(self):
-        import pyvirtualcam
-        
-        # Initial Setup
-        self.cap = self._open_camera_robust(self.camera_index)
-        
-        while self.running:
-            # Handle Camera Switch
-            if self.pending_index is not None:
-                if self.pending_index != self.camera_index:
-                    prev_index = self.camera_index
-                    logging.info(f"Switching camera from {prev_index} to {self.pending_index}...")
-                    
-                    # Release old
-                    if self.cap:
-                        self.cap.release()
-                        
-                    # Try new
-                    new_cap = self._open_camera_robust(self.pending_index)
-                    
-                    if new_cap:
-                        self.camera_index = self.pending_index
-                        self.cap = new_cap
-                    else:
-                         logging.error(f"Failed to open camera {self.pending_index}! Reverting to {prev_index}...")
-                         # Revert
-                         self.camera_index = prev_index
-                         self.cap = self._open_camera_robust(self.camera_index)
-                         if not self.cap:
-                             logging.critical("Fatal: Could not re-open previous camera either.")
-                    
-                    # Reset VCam to force resolution check
-                    if self.vcam:
-                        self.vcam.close()
-                        self.vcam = None
-                        
-                self.pending_index = None
+    def _switch_camera(self, index):
+        if self.cap:
+            self.cap.release()
+        self.cap = self._open_camera(index)
+        if self.cap:
+            self.camera_index = index
+        else:
+            logging.error(f"Reverting to camera {self.camera_index}")
+            self.cap = self._open_camera(self.camera_index)
 
-            if self.cap is None or not self.cap.isOpened():
+    def _apply_filters(self, frame):
+        frame = apply_zoom(frame, self.zoom_level, self.pan_x, self.pan_y)
+        if self.hdr_enabled:
+            frame = apply_hdr(frame)
+        frame = apply_brightness_contrast(frame, self.brightness, self.contrast)
+        frame = apply_color_preset(frame, self.color_preset)
+        frame = apply_saturation(frame, self.saturation)
+        frame = apply_sharpness(frame, self.sharpness)
+        return apply_vignette(frame, self.vignette_strength)
+
+    def _broadcast(self, frame):
+        h, w = frame.shape[:2]
+        try:
+            if self.vcam and (self.vcam.width, self.vcam.height) != (w, h):
+                self._close_vcam()
+            if self.vcam is None:
+                self.vcam = pyvirtualcam.Camera(width=w, height=h, fps=20, fmt=pyvirtualcam.PixelFormat.BGR)
+                logging.info(f"Broadcasting to {self.vcam.device} at {w}x{h}")
+            self.vcam.send(frame)
+        except Exception as e:  # pyvirtualcam backends raise different types
+            logging.error(f"Virtual camera error: {e}")
+            self._close_vcam()
+            self.broadcast_enabled = False
+            self.broadcast_failed = True
+
+    def _process_loop(self):
+        self.cap = self._open_camera(self.camera_index)
+
+        while self.running:
+            # Clear the request before the slow open, so one made meanwhile isn't lost
+            index, self.pending_index = self.pending_index, None
+            if index is not None and index != self.camera_index:
+                self._switch_camera(index)
+
+            if self.cap is None:
                 time.sleep(0.5)
-                if self.pending_index is None: 
-                     self.cap = cv2.VideoCapture(self.camera_index)
+                self.cap = self._open_camera(self.camera_index)
                 continue
-                
+
             ret, frame = self.cap.read()
-            
             if not ret:
-                logging.warning("Failed to read frame")
-                time.sleep(0.1)
+                logging.warning("Failed to read frame, reopening camera")
+                self.cap.release()
+                self.cap = None
+                with self.lock:
+                    self.latest_frame = None
                 continue
-            
-            # Apply Filters
-            # Thread-safe read of parameters
-            b = self.brightness
-            c = self.contrast
-            blur = self.blur_strength
-            face = self.face_enhance
-            
-            zoom = self.zoom_level
-            px = self.pan_x
-            py = self.pan_y
-            
-            hdr = self.hdr_enabled
-            preset = self.color_preset
-            sat = self.saturation
-            vig = self.vignette_strength
-            sharp = self.sharpness
-            
-            broadcast = self.broadcast_enabled
-            
-            try:
-                from filters import apply_brightness_contrast, apply_zoom, apply_hdr, apply_color_preset, apply_saturation, apply_vignette, apply_sharpness
-            except ImportError as e:
-                logging.error(f"Import Error in loop: {e}")
-                time.sleep(1)
-                continue
-            
-            if zoom > 1.0:
-                frame = apply_zoom(frame, zoom_level=zoom, pan_x=px, pan_y=py)
-            
-            # Legacy filters (Blur/Face) removed
-            
-            if hdr:
-                frame = apply_hdr(frame) # Now uses optimized CLAHE
-                
-            frame = apply_brightness_contrast(frame, brightness=b, contrast=c)
-            
-            # Pro Enhancements Application
-            if preset != "none":
-                frame = apply_color_preset(frame, preset)
-            
-            if sat != 1.0:
-                frame = apply_saturation(frame, sat)
-                
-            if sharp > 0.0:
-                frame = apply_sharpness(frame, sharp)
-                
-            if vig > 0.0:
-                frame = apply_vignette(frame, vig)
-            
+
+            frame = self._apply_filters(frame)
             with self.lock:
                 self.latest_frame = frame
-            
-            # Virtual Camera Output
-            if broadcast:
-                try:
-                    h, w = frame.shape[:2]
-                    
-                    if self.vcam is None:
-                        # Initialize matching output resolution
-                        # fmt = pyvirtualcam.PixelFormat.BGR # OpenCV default
-                        self.vcam = pyvirtualcam.Camera(width=w, height=h, fps=20) 
-                        logging.info(f"Virtual Camera initialized: {self.vcam.device} at {w}x{h}")
-                    elif self.vcam.width != w or self.vcam.height != h:
-                         # Re-init if resolution changed
-                        self.vcam.close()
-                        self.vcam = pyvirtualcam.Camera(width=w, height=h, fps=20)
-                        logging.info(f"Virtual Camera re-initialized: {self.vcam.device} at {w}x{h}")
 
-                    # Convert to RGB for pyvirtualcam
-                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    self.vcam.send(frame_rgb)
-                    
-                except Exception as e:
-                    logging.error(f"Virtual Camera Error: {e}")
-                    self.broadcast_enabled = False
-            elif self.vcam:
-                self.vcam.close()
-                self.vcam = None
-            
-            # Simulate processing time
-            time.sleep(1/60) 
- 
-            
-    def get_frame(self):
+            if self.broadcast_enabled:
+                self._broadcast(frame)
+            else:
+                self._close_vcam()
+
+            time.sleep(1 / 60)
+
+    def get_preview_jpeg(self, width=640):
+        """Latest frame as JPEG bytes, downscaled to keep the UI responsive. None if no frame yet."""
         with self.lock:
-            if self.latest_frame is None:
-                return None
-            return self.latest_frame.copy()
-
-    def get_frame_base64(self):
-        import base64
-        frame = self.get_frame()
+            frame = self.latest_frame  # never modified once published, so no copy needed
         if frame is None:
             return None
-        
-    def get_frame_base64(self, width=640):
-        import base64
-        frame = self.get_frame()
-        if frame is None:
-            return None
-        
-        # Downscale for UI Preview Performance (critical for responsiveness)
         h, w = frame.shape[:2]
         if w > width:
-            scale = width / w
-            new_h = int(h * scale)
-            frame = cv2.resize(frame, (width, new_h), interpolation=cv2.INTER_NEAREST)
-        
-        # Encode to JPEG
-        # Lower quality slightly for speed if needed, but 640p is small enough
-        _, buffer = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        
-        # Convert to base64 string
-        img_str = base64.b64encode(buffer).decode('utf-8')
-        return img_str
+            frame = cv2.resize(frame, (width, h * width // w), interpolation=cv2.INTER_AREA)
+        return cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
