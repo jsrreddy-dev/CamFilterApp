@@ -13,9 +13,15 @@ A Windows desktop app that applies real-time filters to your webcam and sends th
 - **Camera switching:** returns to the previous camera if the new one fails to open
 - **Virtual camera output:** through OBS Virtual Camera
 
-## Getting started
+## Download
 
-You need Windows and Python 3.12. To use **Broadcast**, also install [OBS Studio](https://obsproject.com/), which provides the virtual camera driver.
+Get `CamFilterPro.exe` from the [latest release](../../releases/latest). It runs on Windows without Python. Windows may show a SmartScreen warning because the file isn't code-signed.
+
+To use **Broadcast**, also install [OBS Studio](https://obsproject.com/), which provides the virtual camera driver. Turn on **Broadcast**, then choose **OBS Virtual Camera** as the camera in your video app.
+
+## Run from source
+
+You need Windows and Python 3.12.
 
 ```powershell
 py -3.12 -m venv .venv
@@ -23,8 +29,6 @@ py -3.12 -m venv .venv
 pip install -r requirements.txt
 python main.py
 ```
-
-To use it in a call, turn on **Broadcast**, then choose **OBS Virtual Camera** as the camera in your video app.
 
 ## How it works
 
@@ -51,3 +55,5 @@ pyinstaller CamFilterPro.spec
 ```
 
 This creates `dist\CamFilterPro.exe` (about 105 MB), which runs without Python installed.
+
+Every push to `main` that changes the app runs the tests, builds the executable and publishes it as a new release ([workflow](.github/workflows/release.yml)).
